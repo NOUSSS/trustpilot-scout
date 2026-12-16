@@ -3,7 +3,7 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { CONFIG } from './config.js';
 import { session } from './browser.js';
-import { TtlCache, Limiter, cached, prefetch } from './cache.js';
+import { TtlCache, Limiter, Pacer, cached, prefetch } from './cache.js';
 import {
   normalizeFindParams,
   needsServerFilter,
@@ -31,8 +31,11 @@ import {
   CATEGORIES,
   continentCountries,
   mergeCountryPages,
+  refineCategorySlice,
+  refineSearchSlice,
 } from './trustpilot.js';
 import { Collector, reviewMatches } from './reviews.js';
+import { SlicedSource, isSaturated } from './slices.js';
 import { RateLimiter } from './ratelimit.js';
 
 const here = path.dirname(fileURLToPath(import.meta.url));
@@ -75,7 +78,11 @@ const reviewCache = new TtlCache({
 });
 /** Mode retenu (sémantique ou mots-clés) par recherche, pour une pagination stable. */
 const plans = new TtlCache({ ttlMs: CONFIG.cacheTtlMs, maxEntries: CONFIG.cacheMaxEntries });
-const limiter = new Limiter(CONFIG.maxConcurrency);
+/** Sources découpées en tranches, par pays : l'ordre de leurs tranches reste le même d'une requête à l'autre. */
+const sources = new TtlCache({ ttlMs: CONFIG.cacheTtlMs, maxEntries: 200 });
+const limiter = new Limiter(CONFIG.maxConcurrency, {
+  pacer: new Pacer({ perMin: CONFIG.pacePerMin, burst: CONFIG.paceBurst, reserve: CONFIG.paceReserve }),
+});
 const rateLimiter = new RateLimiter({ max: CONFIG.rateLimitPerMin, windowMs: 60 * 1000 });
 /** Pages lues pour un parcours : elles passent après les recherches simples. */
 const BACKGROUND = { background: true };
@@ -181,7 +188,6 @@ app.get('/api/options', (req, res) => {
     countries: COUNTRIES,
     continents: CONTINENTS.map(({ id, name }) => ({ id, name })),
     categories: CATEGORIES,
-    maxPage: 1000,
   });
 });
 
@@ -216,43 +222,60 @@ async function loadDomain(domain, params) {
   return null;
 }
 
-/** Page `n` de la source d'entreprises dans un pays : le secteur s'il est choisi, sinon la recherche. */
-async function loadCountrySource(p, page) {
-  if (p.category) {
-    const pathname = buildCategoryPath({ ...categorySource(p), page });
-    return (await load(cache, pathname, parseCategoryPage, BACKGROUND)).payload;
+/**
+ * Source d'entreprises dans un pays : le secteur s'il est choisi, sinon la
+ * recherche. Saturée (plus de 10 000 résultats), elle se poursuit en tranches.
+ */
+function countrySource(p) {
+  const fromCategory = Boolean(p.category);
+  const base = fromCategory ? categorySource(p) : searchSource(p);
+  const key = JSON.stringify([fromCategory, base]);
+  let source = sources.get(key);
+  if (!source) {
+    source = fromCategory
+      ? new SlicedSource(base, {
+          load: async (slice, page) =>
+            (await load(cache, buildCategoryPath({ ...slice, page }), parseCategoryPage, BACKGROUND)).payload,
+          refine: refineCategorySlice,
+        })
+      : new SlicedSource(base, {
+          load: async (slice, page) => (await loadSearch({ ...slice, page }, BACKGROUND)).payload,
+          refine: refineSearchSlice,
+        });
+    sources.set(key, source);
   }
-  return (await loadSearch({ ...searchSource(p), page }, BACKGROUND)).payload;
+  return source;
 }
+
+/** Page `n` de la source dans un pays, ou null au-delà de sa fin. */
+const loadCountrySource = (p, page) => countrySource(p).page(page);
 
 /**
  * Page `n` de la source. Pour un continent, la page `n` de chacun de ses pays
- * qui en a autant (connu par sa première page, en cache). Une erreur passagère
- * fait échouer la page entière : relue, les pays déjà lus ressortent du cache.
+ * qui en a autant. Une erreur passagère fait échouer la page entière : relue,
+ * les pays déjà lus ressortent du cache.
  */
 async function loadSource(p, page) {
   // La recherche par ville ignore le pays : la même page servirait pour chaque pays.
   const countries = p.category || !p.city ? continentCountries(p.country) : null;
-  if (!countries) return loadCountrySource(p, page);
+  if (!countries) {
+    return (
+      (await loadCountrySource(p, page)) ?? { items: [], pagination: { page, totalPages: 0, totalResults: 0 } }
+    );
+  }
   let notFound = null;
-  const read = async (country, n) => {
+  const read = async (country) => {
     try {
-      return await loadCountrySource({ ...p, country }, n);
+      return await loadCountrySource({ ...p, country }, page);
     } catch (err) {
       if (err.status !== 404) throw err;
       notFound = err;
       return null;
     }
   };
-  const firsts = await Promise.all(countries.map((country) => read(country, 1)));
+  const pages = await Promise.all(countries.map(read));
   // Secteur inconnu partout : même erreur que pour un seul pays.
-  if (notFound && firsts.every((first) => !first)) throw notFound;
-  const pages =
-    page === 1
-      ? firsts
-      : await Promise.all(
-          countries.map((country, i) => (firsts[i]?.pagination.totalPages >= page ? read(country, page) : null))
-        );
+  if (page === 1 && notFound && pages.every((first) => !first)) throw notFound;
   return mergeCountryPages(pages, page, { byReviews: Boolean(p.category) && p.sort === 'reviews' });
 }
 
@@ -291,8 +314,11 @@ async function findCompany(p) {
   };
 }
 
-/** Liste directe : Trustpilot applique tous les filtres, sa pagination fait foi. */
-async function findList(p) {
+/**
+ * Liste directe : Trustpilot applique tous les filtres, sa pagination fait foi.
+ * Au-delà de 10 000 résultats, il n'en sert plus : la liste est collectée en tranches.
+ */
+async function findList(p, owner, signal) {
   const fromCategory = Boolean(p.category);
   const loadPage = (page) =>
     fromCategory
@@ -304,6 +330,7 @@ async function findList(p) {
   const page = Math.min(p.page, Math.max(lastPage, 1));
   // Page demandée au-delà du total : on récupère la dernière réelle.
   if (page !== p.page) loaded = await loadPage(page);
+  if (isSaturated(loaded.payload.pagination)) return findCollected(p, owner, signal);
   const final = loaded.payload;
   // Trustpilot renvoie la page demandée même au-delà du total : on s'aligne sur la réelle.
   const pagination = { ...final.pagination, page, hasNext: page < lastPage, hasPrevious: page > 1 };
@@ -330,6 +357,12 @@ async function findCollected(p, owner, signal) {
   const scan = p.kind === 'scan';
   const profile = needsProfile(p);
   const perPage = scan ? CONFIG.reviewPerPage : 20;
+  // Liste sans filtre du serveur (source saturée, continent) : lue à la demande, page
+  // après page, sans fouille de fond. Une lecture continue de milliers de pages fait
+  // refuser la session par Trustpilot (429 après ~300 pages en 90 s, mesuré le 2026-12-16).
+  // Les tranches se recoupent : des pages lues en double sont prévues dans le plafond.
+  const onDemand = !scan && !profile && !needsServerFilter(p);
+  const maxHits = onDemand ? CONFIG.listMaxHits : CONFIG.reviewMaxHits;
   // Fiche lue pour chaque entreprise : avis filtrés pour une fouille, sinon les
   // plus récents. Même page que la fiche ouverte ensuite : elle sortira du cache.
   const readCompany = async (business) => {
@@ -355,6 +388,8 @@ async function findCollected(p, owner, signal) {
       : profile
         ? async (business) => (profileMatches(p, await readCompany(business)) ? business : null)
         : null,
+    maxHits,
+    maxPages: onDemand ? Math.ceil(maxHits / 10) * 2 : CONFIG.reviewMaxScanPages,
   };
   const key = JSON.stringify([
     p.kind, p.q, p.category, p.country, p.city, p.trustscore, p.numberOfReviews,
@@ -362,21 +397,21 @@ async function findCollected(p, owner, signal) {
   ]);
   const fresh = !collector.peek(key);
   // Pages de résultats maximum : celles que remplit le plafond de résultats.
-  const maxPage = Math.ceil(CONFIG.reviewMaxHits / perPage);
+  const maxPage = Math.ceil(maxHits / perPage);
   const page = Math.min(p.page, maxPage);
-  const needed = p.fill ? CONFIG.reviewMaxHits : page * perPage + 1;
+  const needed = p.fill && !onDemand ? maxHits : page * perPage + 1;
   const state = await collector.ensure(key, job, needed, { owner, signal });
 
   // Page au-delà des résultats disponibles : on retombe sur la dernière utile.
   // La dernière page de la source peut dépasser le plafond : on n'en sert que le plafond.
-  const hits = state.hits.slice(0, CONFIG.reviewMaxHits);
+  const hits = state.hits.slice(0, maxHits);
   const lastUseful = Math.max(1, Math.ceil(hits.length / perPage));
   const current = Math.min(page, lastUseful);
   const offset = (current - 1) * perPage;
   // La requête peut revenir avant la fin de la page du parcours : ses drapeaux ne sont
   // pas encore posés. Plafond déjà atteint : il sera « capped » et rien de plus ne sera
   // servi ; sinon les fiches restantes de la page peuvent encore donner des résultats.
-  const full = state.hits.length >= CONFIG.reviewMaxHits;
+  const full = state.hits.length >= maxHits;
   const capped = state.capped || (full && !state.exhausted);
   // Des entreprises en attente (avis illisibles pour l'instant) : relancer peut encore en
   // trouver, sauf au plafond, où un résultat de plus ne serait jamais servi.
@@ -399,12 +434,14 @@ async function findCollected(p, owner, signal) {
       // Entreprises examinées : celles remises à plus tard n'en sont pas encore.
       scannedBusinesses: state.examined,
       totalBusinesses: state.totalSource,
+      totalAtLeast: state.totalAtLeast,
       hasNext: hits.length > offset + perPage || (more && current < maxPage),
       hasPrevious: current > 1,
       exhausted: state.exhausted,
       capped,
       more,
       partial: state.partial && more,
+      onDemand,
     },
     cache: fresh ? 'miss' : 'shared',
   };
@@ -444,7 +481,7 @@ app.get('/api/find', async (req, res) => {
     ) {
       body = await findCollected(params, clientKey(req), gone.signal);
     }
-    else body = await findList(params);
+    else body = await findList(params, clientKey(req), gone.signal);
     res.set('Cache-Control', body.collected ? 'no-store' : 'public, max-age=60');
     res.json(body);
   } catch (err) {

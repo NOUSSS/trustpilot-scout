@@ -37,19 +37,59 @@ export class TtlCache {
 }
 
 /**
+ * Cadence des requêtes (seau à jetons) : `burst` d'un coup, puis `perMin` par
+ * minute. Les tâches de fond laissent `reserve` jetons aux autres : une fouille
+ * qui tourne ne fait pas attendre une recherche simple. `perMin` à 0 : sans cadence.
+ */
+export class Pacer {
+  constructor({ perMin, burst, reserve = 0, now = Date.now, sleep = (ms) => new Promise((r) => setTimeout(r, ms)) }) {
+    this.perMs = perMin / 60000;
+    this.burst = Math.max(1, burst);
+    this.reserve = Math.min(reserve, this.burst - 1);
+    this.tokens = this.burst;
+    this.now = now;
+    this.sleep = sleep;
+    this.last = now();
+  }
+
+  refill() {
+    const now = this.now();
+    this.tokens = Math.min(this.burst, this.tokens + (now - this.last) * this.perMs);
+    this.last = now;
+  }
+
+  /** Attend un jeton : au-dessus de la réserve pour une tâche de fond. */
+  async take({ background = false } = {}) {
+    if (!(this.perMs > 0)) return;
+    const needed = 1 + (background ? this.reserve : 0);
+    for (;;) {
+      this.refill();
+      if (this.tokens >= needed) {
+        this.tokens -= 1;
+        return;
+      }
+      await this.sleep(Math.ceil((needed - this.tokens) / this.perMs));
+    }
+  }
+}
+
+/**
  * Limite le nombre d'exécutions simultanées. Les tâches de fond (parcours,
  * fouille des avis) passent après les autres : une fouille ne fait pas
- * attendre une recherche simple.
+ * attendre une recherche simple. Avec un `pacer`, chaque tâche attend son jeton
+ * avant de prendre une place : celles qui patientent ne bloquent pas les autres.
  */
 export class Limiter {
-  constructor(max) {
+  constructor(max, { pacer = null } = {}) {
     this.max = max;
+    this.pacer = pacer;
     this.active = 0;
     this.waiting = [];
     this.background = [];
   }
 
   async run(task, { background = false } = {}) {
+    if (this.pacer) await this.pacer.take({ background });
     if (this.active >= this.max) {
       await new Promise((resolve) => (background ? this.background : this.waiting).push(resolve));
     }

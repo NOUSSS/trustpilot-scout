@@ -608,22 +608,25 @@ function renderPager(p) {
 
 const cacheLabel = (c) => (c === 'hit' ? 'cache' : c === 'shared' ? 'requête partagée' : 'réseau');
 
+/** Entreprises de la source : Trustpilot n’en compte pas plus de 10 000, c’est alors un minimum. */
+const sourceTotal = (p) => (p.totalBusinesses != null ? nf(p.totalBusinesses) + (p.totalAtLeast ? '+' : '') : '?');
+
 /** Méta d'une collecte : avancement du parcours de la source. */
 function scanMeta(p) {
-  const total = p.totalBusinesses != null ? nf(p.totalBusinesses) : '?';
+  const total = sourceTotal(p);
   return `page ${p.page} · ${nf(p.scannedBusinesses)} entreprises parcourues / ${total}` +
-    (p.capped ? ' · limite de la fouille atteinte' : '');
+    (p.capped ? ' · plafond de la collecte atteint' : '');
 }
 
 /** Méta pendant les relances automatiques d'une collecte encore vide. */
 function progressMeta(p) {
-  const total = p.totalBusinesses != null ? nf(p.totalBusinesses) : '?';
+  const total = sourceTotal(p);
   return `fouille en cours · ${nf(p.scannedBusinesses)} entreprises parcourues / ${total}`;
 }
 
 /** Collecte arrêtée sans résultat, mais la source n’est pas épuisée : on dit où elle en est. */
 function pendingBox(p) {
-  const total = p.totalBusinesses != null ? ` sur ${nf(p.totalBusinesses)}` : '';
+  const total = p.totalBusinesses != null ? ` sur ${sourceTotal(p)}` : '';
   const box = stateBox(
     'inbox',
     'Rien trouvé pour l’instant',
@@ -638,9 +641,10 @@ function pendingBox(p) {
 
 function renderList(data) {
   const p = data.pagination;
-  els.meta.textContent = data.collected
+  // Liste lue à la demande au-delà des 10 000 de Trustpilot : son nombre de pages n'est pas connu.
+  els.meta.textContent = data.collected && !p.onDemand
     ? scanMeta(p)
-    : `page ${p.page} / ${Math.max(p.totalPages, 1)} · ${cacheLabel(data.cache)}`;
+    : `page ${p.page}${p.onDemand ? '' : ` / ${Math.max(p.totalPages, 1)}`} · ${cacheLabel(data.cache)}`;
 
   if (!data.items.length && data.collected && p.hasNext) {
     els.results.replaceChildren(pendingBox(p));
@@ -720,14 +724,15 @@ function render(data) {
   els.head.hidden = false;
   els.export.disabled = data.items.length === 0;
   els.countLabel.textContent = COUNT_LABELS[data.kind];
-  els.count.textContent = nf(data.collected ? data.pagination.found : data.pagination.totalResults);
+  const p = data.pagination;
+  els.count.textContent = p.onDemand ? sourceTotal(p) : nf(data.collected ? p.found : p.totalResults);
 
   if (data.kind === 'scan') renderScan(data);
   else if (data.kind === 'company') renderCompany(data);
   else renderList(data);
 
   // La fouille de fond continue : on le dit sous les résultats.
-  if (data.collected && data.items.length && data.pagination.more) scanLine('Fouille en cours, d’autres résultats arrivent…');
+  if (data.collected && !p.onDemand && data.items.length && p.more) scanLine('Fouille en cours, d’autres résultats arrivent…');
 }
 
 /** Ligne d’état de la fouille sous les résultats ; sans texte, elle disparaît. */
@@ -925,7 +930,7 @@ async function go(page = 1, depth = 0, waits = 0, last = null) {
     syncUrl();
     render(data);
     els.head.scrollIntoView({ behavior: 'smooth', block: 'start' });
-    if (data.collected && p.more && data.items.length) {
+    if (data.collected && !p.onDemand && p.more && data.items.length) {
       qs.set('page', String(state.page));
       fill(qs, controller, p, started);
     }

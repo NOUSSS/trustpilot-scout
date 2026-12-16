@@ -19,6 +19,8 @@ import {
   parseCompanyPage,
   continentCountries,
   mergeCountryPages,
+  refineCategorySlice,
+  refineSearchSlice,
   CONTINENTS,
   COUNTRIES,
   CATEGORIES,
@@ -133,7 +135,9 @@ test('normalizeFindParams borne la page', () => {
   assert.equal(find('q=x&page=abc').page, 1);
   assert.equal(find('q=x&page=-4').page, 1);
   assert.equal(find('q=x&page=7').page, 7);
-  assert.equal(find('q=x&page=99999').page, 1000);
+  // Une liste saturée est collectée par le serveur au-delà des 1000 pages de Trustpilot.
+  assert.equal(find('q=x&page=99999').page, 99999);
+  assert.equal(find('q=x&page=999999').page, 100000);
   assert.equal(find('q=fnac.com&page=50').page, 10);
 });
 
@@ -171,6 +175,10 @@ test('mergeCountryPages alterne les pays et compte les pages lues', () => {
   assert.equal(merged.pagination.totalResults, 120);
   assert.equal(merged.pagination.sourcePages, 2);
   assert.equal(merged.pagination.page, 1);
+  assert.equal(merged.pagination.atLeast, false);
+  const saturated = pageOf('us', 1, 500, 10000);
+  saturated.pagination.atLeast = true;
+  assert.equal(mergeCountryPages([saturated, pageOf('ca', 1, 1, 3)], 1).pagination.atLeast, true);
 
   const byReviews = mergeCountryPages([pageOf('fr', 2, 1, 2), pageOf('be', 3, 1, 3)], 1, { byReviews: true });
   assert.deepEqual(byReviews.items.map((b) => b.reviews), [20, 10, 10, 0, 0]);
@@ -333,7 +341,57 @@ test('parseCategoryPage', () => {
     page: 2, pageSize: 20, totalPages: 4, totalResults: 61, hasNext: true, hasPrevious: true,
   });
   assert.deepEqual(parsed.category, { id: 'bank', name: 'Banque' });
+  assert.deepEqual(parsed.subcategories, []);
   assert.throws(() => parseCategoryPage(page({})), (err) => err.retryable === true);
+});
+
+test('parseCategoryPage relève les sous-secteurs peuplés', () => {
+  const parsed = parseCategoryPage(
+    page({
+      businessUnits: { businesses: [], totalHits: 10000, perPage: 20, totalPages: 500 },
+      categories: {
+        currentCategory: { categoryId: 'shopping_fashion', displayName: 'Shopping' },
+        subCategories: [
+          { categoryId: 'accessories', parentId: 'shopping_fashion', numberOfBusinesses: 6313 },
+          { categoryId: 'vide', parentId: 'shopping_fashion', numberOfBusinesses: 0 },
+          { categoryId: 'ailleurs', parentId: 'autre', numberOfBusinesses: 5 },
+          { categoryId: 'clothing_underwear', parentId: 'shopping_fashion', numberOfBusinesses: 32058 },
+        ],
+      },
+    })
+  );
+  assert.deepEqual(parsed.subcategories, ['accessories', 'clothing_underwear']);
+});
+
+test('refineCategorySlice : sous-secteurs, puis note plus haute et autres tris', () => {
+  const slice = { category: 'shopping_fashion', country: 'US', trustscore: '', sort: 'relevance', page: 1 };
+  assert.deepEqual(
+    refineCategorySlice(slice, { subcategories: ['a', 'b'] }).map((s) => s.category),
+    ['a', 'b']
+  );
+  const leaf = refineCategorySlice({ ...slice, category: 'clothing_store' }, { subcategories: [] });
+  assert.deepEqual(
+    leaf.map((s) => [s.trustscore, s.sort, Boolean(s.resorted)]),
+    [['3.0', 'relevance', false], ['', 'reviews', true], ['', 'recent', true]]
+  );
+  // Un tri déjà changé ne se change plus ; la note la plus haute n'a plus de suite.
+  assert.deepEqual(
+    refineCategorySlice({ ...slice, sort: 'reviews', resorted: true, trustscore: '4.0' }, {}).map((s) => s.trustscore),
+    ['4.5']
+  );
+  assert.deepEqual(refineCategorySlice({ ...slice, resorted: true, trustscore: '4.5' }, {}), []);
+});
+
+test('refineSearchSlice : un pays à la fois, puis nombre d’avis et note plus hauts', () => {
+  const slice = { query: 'shop', trustscore: '', numberOfReviews: '', location: '', claimed: false, page: 1 };
+  const byCountry = refineSearchSlice(slice);
+  assert.equal(byCountry.length, COUNTRIES.length);
+  assert.ok(byCountry.some((s) => s.location === 'France'));
+  assert.deepEqual(
+    refineSearchSlice({ ...slice, location: 'France' }).map((s) => [s.numberOfReviews, s.trustscore]),
+    [['25', ''], ['', '3.0']]
+  );
+  assert.deepEqual(refineSearchSlice({ ...slice, location: 'Lyon', numberOfReviews: '500', trustscore: '4.5' }), []);
 });
 
 test('parseCompanyPage', () => {

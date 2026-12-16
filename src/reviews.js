@@ -29,6 +29,10 @@ const ENRICH_BATCH = 20;
 /** Essais d'interrogation des avis d'une entreprise avant de l'abandonner. */
 const MAX_ENRICH_TRIES = 3;
 
+/** Plafonds d'un travail : les siens, sinon ceux de la fouille des avis. */
+const maxHits = (job) => job.maxHits ?? CONFIG.reviewMaxHits;
+const maxPages = (job) => job.maxPages ?? CONFIG.reviewMaxScanPages;
+
 /** Erreur définitive (fiche absente, refus) : réessayer ne changerait rien. */
 const isPermanent = (err) => err.status >= 400 && err.status < 500 && err.status !== 429;
 
@@ -45,6 +49,8 @@ const isPermanent = (err) => err.status >= 400 && err.status < 500 && err.status
  * - `preload(n)` (facultatif) → préchauffe la page `n` de la source pendant la
  *   lecture des fiches de la page précédente, pour que `loadPage(n)` la trouve
  *   prête. Jamais attendu ; son échec est ignoré (`loadPage` relira la page).
+ * - `maxHits`, `maxPages` (facultatifs) → plafonds de résultats et de pages lues,
+ *   ceux de la fouille des avis par défaut.
  */
 export class Collector {
   constructor() {
@@ -80,6 +86,8 @@ export class Collector {
       capped: false,
       error: null,
       totalSource: null,
+      /** Source saturée chez Trustpilot : `totalSource` n'en est qu'un minimum. */
+      totalAtLeast: false,
       updatedAt: Date.now(),
       running: null,
       owner: null,
@@ -93,11 +101,16 @@ export class Collector {
     return state;
   }
 
+  /** Oublie les états inactifs les plus anciens : trop nombreux, ou trop de résultats gardés en tout. */
   prune() {
-    if (this.states.size <= CONFIG.reviewStateMax) return;
+    let hits = 0;
+    for (const s of this.states.values()) hits += s.hits.length;
+    if (this.states.size <= CONFIG.reviewStateMax && hits <= CONFIG.collectedMaxHits) return;
     const idle = [...this.states.values()].filter((s) => !s.running).sort((a, b) => a.updatedAt - b.updatedAt);
-    for (const state of idle.slice(0, this.states.size - CONFIG.reviewStateMax)) {
+    for (const state of idle) {
+      if (this.states.size <= CONFIG.reviewStateMax && hits <= CONFIG.collectedMaxHits) break;
       this.states.delete(state.key);
+      hits -= state.hits.length;
     }
   }
 
@@ -130,7 +143,10 @@ export class Collector {
     state.scannedPages = pageNumber;
     state.sourcePages += payload.pagination.sourcePages ?? 1;
     state.scannedItems += payload.items.length;
-    if (state.totalSource == null) state.totalSource = payload.pagination.totalResults;
+    if (state.totalSource == null) {
+      state.totalSource = payload.pagination.totalResults;
+      state.totalAtLeast = Boolean(payload.pagination.atLeast);
+    }
     if (!payload.items.length || pageNumber >= payload.pagination.totalPages) state.exhausted = true;
 
     // Une même page peut citer deux fois une entreprise (deux pays d'un continent) : elle ne compte qu'une fois.
@@ -140,21 +156,15 @@ export class Collector {
       return true;
     });
 
-    // L'ordre de poussée suit l'ordre de la source pour une pagination stable.
-    if (!job.enrich) {
-      state.examined += payload.items.length;
-      state.hits.push(...targets);
-      this.wake(state);
-      return;
-    }
     // La page suivante part avant les fiches, pour prendre son créneau en tête de
-    // file : sinon le limiteur reste à moitié vide pendant sa lecture.
+    // file : sinon le limiteur reste à moitié vide pendant sa lecture. Sans fiche à
+    // lire, elle est prête pour la page suivante de la liste.
     if (
       job.preload &&
-      targets.length &&
+      (targets.length || !job.enrich) &&
       !state.exhausted &&
-      state.sourcePages < CONFIG.reviewMaxScanPages &&
-      state.hits.length < CONFIG.reviewMaxHits
+      state.sourcePages < maxPages(job) &&
+      state.hits.length < maxHits(job)
     ) {
       try {
         const preloading = job.preload(pageNumber + 1);
@@ -162,6 +172,13 @@ export class Collector {
       } catch {
         /* simple préchauffage : `loadPage` relira la page */
       }
+    }
+    // L'ordre de poussée suit l'ordre de la source pour une pagination stable.
+    if (!job.enrich) {
+      state.examined += payload.items.length;
+      state.hits.push(...targets);
+      this.wake(state);
+      return;
     }
     // Les entreprises écartées par le filtre sont examinées d'emblée ; les autres, à la lecture de leur fiche.
     state.examined += payload.items.length - targets.length;
@@ -254,7 +271,7 @@ export class Collector {
     if (signal?.aborted) return state;
     const sourceDone = state.exhausted || state.capped;
     // Fiches remises à plus tard : elles ne valent la peine d'être lues que sous le plafond.
-    const unread = state.deferred.length > 0 && state.hits.length < CONFIG.reviewMaxHits;
+    const unread = state.deferred.length > 0 && state.hits.length < maxHits(job);
     if (!state.pending.length && (state.hits.length >= needed || (sourceDone && !unread))) return state;
 
     this.admit(owner);
@@ -266,7 +283,7 @@ export class Collector {
       // Budget dépassé, ou plus aucune requête n'attend : on s'arrête, la suite reprendra d'ici.
       const stop = () => Date.now() - started > CONFIG.reviewScanBudgetMs || !state.waiters;
       if (state.pending.length) await this.enrichBatches(state, job, state.pending.splice(0), stop);
-      while (state.hits.length < needed && state.hits.length < CONFIG.reviewMaxHits) {
+      while (state.hits.length < needed && state.hits.length < maxHits(job)) {
         if (stop()) {
           state.partial = true;
           break;
@@ -276,12 +293,12 @@ export class Collector {
           await this.enrichBatches(state, job, state.deferred.splice(0), stop);
           continue;
         }
-        if (state.exhausted || state.sourcePages >= CONFIG.reviewMaxScanPages) break;
+        if (state.exhausted || state.sourcePages >= maxPages(job)) break;
         await this.scanOnePage(state, job, stop);
       }
       if (
         !state.exhausted &&
-        (state.sourcePages >= CONFIG.reviewMaxScanPages || state.hits.length >= CONFIG.reviewMaxHits)
+        (state.sourcePages >= maxPages(job) || state.hits.length >= maxHits(job))
       ) {
         state.capped = true;
         state.partial = true;

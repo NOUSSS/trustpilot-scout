@@ -1,6 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { Collector } from '../src/reviews.js';
+import { CONFIG } from '../src/config.js';
 
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
@@ -366,6 +367,52 @@ test('Collector : le plafond compte les pages lues, pas les tours d’un contine
   assert.equal(state.sourcePages, 120);
   assert.equal(state.capped, true);
   assert.equal(state.exhausted, false);
+});
+
+test('Collector : une liste sans fiche suit ses propres plafonds et précharge la page suivante', async () => {
+  const collector = new Collector();
+  const calls = [];
+  const preloads = [];
+  const source = pagedSource(1000, 20, calls);
+  const job = {
+    loadPage: async (n) => {
+      const payload = await source(n);
+      return { ...payload, pagination: { ...payload.pagination, totalResults: 10000, atLeast: true } };
+    },
+    preload: (n) => { preloads.push(n); },
+    keep: () => true,
+    maxHits: 1000,
+    maxPages: 500,
+  };
+  // Bien au-delà des 600 résultats de la fouille des avis.
+  const state = await collector.ensure('liste', job, 1000);
+  await settled(state);
+  assert.equal(state.hits.length, 1000);
+  assert.equal(calls.length, 50);
+  assert.equal(state.capped, true);
+  assert.equal(state.totalSource, 10000);
+  assert.equal(state.totalAtLeast, true);
+  // La page suivante après chaque page lue.
+  assert.deepEqual(preloads.slice(0, 3), [2, 3, 4]);
+});
+
+test('Collector : les états inactifs les plus anciens partent au-delà du total de résultats gardés', async () => {
+  const collector = new Collector();
+  const saved = CONFIG.collectedMaxHits;
+  CONFIG.collectedMaxHits = 30;
+  try {
+    const job = { loadPage: pagedSource(1, 20, []), keep: () => true };
+    await settled(await collector.ensure('a', job, 20));
+    await settled(await collector.ensure('b', job, 20));
+    assert.ok(collector.peek('a'));
+    // À la création du troisième état, les deux premiers gardent 40 résultats : le plus ancien part.
+    await settled(await collector.ensure('c', job, 20));
+    assert.equal(collector.peek('a'), null);
+    assert.ok(collector.peek('b'));
+    assert.ok(collector.peek('c'));
+  } finally {
+    CONFIG.collectedMaxHits = saved;
+  }
 });
 
 test('Collector : une entreprise citée deux fois dans la même page ne compte qu’une fois', async () => {

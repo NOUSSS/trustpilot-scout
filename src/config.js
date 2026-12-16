@@ -24,11 +24,19 @@ export const CONFIG = {
   host: process.env.HOST || '127.0.0.1',
   userAgent: UA,
   locale: process.env.TP_LOCALE || 'en-US',
-  /** Durée de vie du cache des pages de résultats. */
-  cacheTtlMs: envNumber('TP_CACHE_TTL_MS', 10 * 60 * 1000),
-  cacheMaxEntries: envNumber('TP_CACHE_MAX', 600, 1),
+  /** Durée de vie du cache des pages de résultats : les listes bougent peu, une heure. */
+  cacheTtlMs: envNumber('TP_CACHE_TTL_MS', 60 * 60 * 1000),
+  cacheMaxEntries: envNumber('TP_CACHE_MAX', 3000, 1),
   /** Nombre de requêtes simultanées vers Trustpilot. */
   maxConcurrency: envNumber('TP_CONCURRENCY', 3, 1),
+  /**
+   * Cadence des requêtes vers Trustpilot, pour tout le serveur : son pare-feu
+   * refuse la session (429) au-delà d'un certain débit par adresse. `TP_PACE_PER_MIN`
+   * à 0 : sans cadence. Les tâches de fond laissent `paceReserve` jetons aux recherches.
+   */
+  pacePerMin: envNumber('TP_PACE_PER_MIN', 50),
+  paceBurst: envNumber('TP_PACE_BURST', 30, 1),
+  paceReserve: 5,
   /** Durée maximale d'un fetch de page (ms). */
   fetchTimeoutMs: envNumber('TP_FETCH_TIMEOUT_MS', 15000, 1),
   tokenTimeoutMs: 25000,
@@ -41,6 +49,14 @@ export const CONFIG = {
   reviewSnippets: 3,
   reviewStateTtlMs: 10 * 60 * 1000,
   reviewStateMax: 60,
+
+  /**
+   * Liste lue à la demande par le serveur (secteur ou recherche au-delà des 10 000
+   * de Trustpilot, continent) : une page de la source en donne 10 à 20.
+   */
+  listMaxHits: envNumber('TP_LIST_MAX_HITS', 50000, 1),
+  /** Résultats gardés en mémoire par l'ensemble des collectes, au-delà les plus anciennes inactives partent. */
+  collectedMaxHits: envNumber('TP_COLLECTED_MAX_HITS', 200000, 1),
   reviewCacheTtlMs: 15 * 60 * 1000,
   reviewCacheMax: 800,
 

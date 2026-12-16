@@ -63,15 +63,19 @@ Variables utiles :
 | `PORT` | `8787` | Port d'écoute |
 | `HOST` | `127.0.0.1` | Interface d'écoute |
 | `TP_BROWSER_PATH` | auto | Chemin vers `msedge.exe` / `chrome.exe` |
-| `TP_CACHE_TTL_MS` | `600000` | Durée de vie du cache (10 min) |
+| `TP_CACHE_TTL_MS` | `3600000` | Durée de vie du cache des listes (1 h) |
 | `TP_CONCURRENCY` | `3` | Requêtes simultanées vers Trustpilot |
+| `TP_PACE_PER_MIN` | `50` | Requêtes par minute vers Trustpilot, pour tout le serveur, après une rafale (`0` : sans cadence) |
+| `TP_PACE_BURST` | `30` | Requêtes envoyées d'un coup avant que la cadence s'applique |
 | `TP_SCAN_MAX_PAGES` | `100` | Pages d'entreprises explorées max par recherche d'avis |
 | `TP_SCAN_MAX_HITS` | `600` | Résultats max d'une collecte (fouille ou filtre du serveur) |
 | `TP_SCAN_BUDGET_MS` | `20000` | Budget temps d'un scan d'avis |
+| `TP_LIST_MAX_HITS` | `50000` | Résultats max d'une liste lue à la demande (au-delà des 10 000 de Trustpilot, continent) |
+| `TP_COLLECTED_MAX_HITS` | `200000` | Résultats gardés en mémoire par toutes les collectes ; au-delà, les plus anciennes inactives sont oubliées |
 | `TP_RATE_LIMIT_PER_MIN` | `120` | Requêtes `/api/find` par minute et par client (`0` : sans limite) |
 | `TP_MAX_ACTIVE_SCANS` | `4` | Parcours simultanés au total (2 par client) |
 | `TP_CLIENT_IP_HEADER` | aucun | En-tête qui porte l'adresse du client derrière un proxy de confiance (`cf-connecting-ip` derrière Cloudflare) |
-| `TP_CACHE_MAX` | `600` | Nombre de pages gardées en cache |
+| `TP_CACHE_MAX` | `3000` | Nombre de pages de liste gardées en cache |
 | `TP_FETCH_TIMEOUT_MS` | `15000` | Durée maximale du téléchargement d'une page |
 | `TP_LOCALE` | `en-US` | Langue annoncée par le navigateur headless |
 
@@ -95,11 +99,12 @@ pays, catégories). Le reste n'est jamais transmis au navigateur.
 - cache mémoire LRU avec TTL (clé = recherche normalisée + page) ;
 - déduplication des requêtes en vol : deux clients qui demandent la même chose
   partagent un seul téléchargement ;
-- limitation de concurrence (3) pour ne pas déclencher de blocage ;
+- limitation de concurrence (3) et cadence (50 requêtes par minute après une
+  rafale de 30) pour ne pas déclencher le blocage du pare-feu ; les parcours de
+  fond laissent quelques requêtes d'avance aux recherches simples ;
 - préchargement non bloquant de la page suivante ;
-- clamps : pagination bornée à la dernière page réelle et à 1000 pages max,
-  paramètres validés côté serveur, refus immédiat en 400 sans entreprise,
-  secteur ni texte d'avis ;
+- clamps : pagination bornée à la dernière page réelle, paramètres validés
+  côté serveur, refus immédiat en 400 sans entreprise, secteur ni texte d'avis ;
 - reprise automatique : jeton WAF expiré ou challenge raté → nouveau contexte
   isolé, nouvelle tentative, puis `503` explicite ;
 - recherche dans les avis : état de scan partagé par critères (pas de re-scan
@@ -117,6 +122,22 @@ pays, catégories). Le reste n'est jamais transmis au navigateur.
   fiche de l'entreprise ; les domaines accentués sont convertis en punycode.
 - Avis d'une entreprise : un domaine est essayé tel quel puis avec `www.` ; un
   nom donne la liste des entreprises, dont chaque carte ouvre les avis.
+
+### Au-delà de 10 000 résultats
+
+Trustpilot ne sert ni ne compte plus de 10 000 résultats par requête (500 pages
+de secteur, 1000 de recherche). Une liste qui les atteint est lue en tranches,
+chacune sous la fenêtre : d'abord la requête elle-même (ses 10 000 premiers
+résultats, dans l'ordre demandé), puis, pour un secteur, ses sous-secteurs et
+spécialités, et pour une spécialité encore saturée, les notes minimales
+suivantes et les deux autres tris ; pour une recherche, chaque pays, puis les
+nombres d'avis et notes minimales suivants. Une tranche n'est ouverte que
+lorsqu'on l'atteint, et les entreprises déjà vues sont écartées.
+
+Cette liste est lue à la demande, page après page (la suivante est
+préchargée) : une lecture continue de milliers de pages fait refuser la
+session par Trustpilot (429 après ~300 pages en 90 s). Le compteur affiche
+alors « 10 000+ ».
 
 ### Recherche dans les avis
 
@@ -153,8 +174,11 @@ Tous les paramètres sont facultatifs, mais il faut au moins `q`, `category` ou 
 Renvoie `kind` (`company`, `scan` ou `list`), `items` et `pagination`. Une
 collecte filtrée par le serveur (fouille des avis, ou nom et nombre d’avis
 appliqués à un secteur) renvoie `collected: true` et une pagination sur ce qui
-a été trouvé (`found`, `scannedBusinesses`, `totalBusinesses`, `partial`, `capped`,
-`more` : la collecte peut encore trouver des résultats).
+a été trouvé (`found`, `scannedBusinesses`, `totalBusinesses`, `totalAtLeast` :
+ce total n'est qu'un minimum, `partial`, `capped`, `more` : la collecte peut encore
+trouver des résultats, `onDemand` : liste lue page après page, sans fouille de fond).
+Une liste saturée (10 000 résultats chez Trustpilot) ou sur un continent est ainsi
+collectée.
 
 `GET /api/health` — état du navigateur, du jeton et du cache.
 
@@ -162,7 +186,10 @@ a été trouvé (`found`, `scannedBusinesses`, `totalBusinesses`, `partial`, `ca
 
 - Trustpilot ne propose que les seuils 25/50/100/250/500 avis et 3/4/4,5
   étoiles : ce sont les seuls filtres serveur disponibles.
-- La pagination Trustpilot s'arrête à 1000 pages (10 000 résultats).
+- La pagination Trustpilot s'arrête à 10 000 résultats : au-delà, la liste est
+  lue en tranches, à la demande, sans saut direct vers une page lointaine ni
+  total exact. Les entreprises d'un pays hors de la liste des pays ne sont
+  atteintes par une recherche saturée que dans ses 10 000 premiers résultats.
 - Recherche : pas de tri, l'ordre est celui de la pertinence Trustpilot. Les
   secteurs proposent trois tris, mais aucun par note.
 - Avis d'une entreprise : Trustpilot ne sert que 10 pages (200 avis) par

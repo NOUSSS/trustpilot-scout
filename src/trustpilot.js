@@ -103,6 +103,8 @@ const CATEGORY_SET = new Set(
 );
 
 const MAX_PAGE = 1000;
+/** Pages d'une liste collectée par le serveur (au-delà des 10 000 de Trustpilot) : simple borne de saisie. */
+const MAX_LIST_PAGE = 100000;
 /** Au-delà de la 10e page d'avis, Trustpilot exige une connexion. */
 const MAX_REVIEW_PAGE = 10;
 
@@ -245,7 +247,7 @@ export function normalizeFindParams(searchParams) {
   if (kind !== 'company' && !q && !category && !term && !phrase) {
     throw new ValidationError('Indique une entreprise, un secteur ou un texte à chercher dans les avis');
   }
-  const maxPage = kind === 'company' ? MAX_REVIEW_PAGE : MAX_PAGE;
+  const maxPage = kind === 'company' ? MAX_REVIEW_PAGE : MAX_LIST_PAGE;
 
   return {
     kind, q, domain, category, country, city, trustscore, numberOfReviews,
@@ -411,7 +413,11 @@ export function mergeCountryPages(pages, round, { byReviews = false } = {}) {
   const totalResults = lists.reduce((sum, p) => sum + p.pagination.totalResults, 0);
   return {
     items,
-    pagination: { ...paginate(round, totalPages, totalResults, items.length), sourcePages: lists.length },
+    pagination: {
+      ...paginate(round, totalPages, totalResults, items.length),
+      sourcePages: lists.length,
+      atLeast: lists.some((p) => p.pagination.atLeast),
+    },
   };
 }
 
@@ -463,7 +469,48 @@ export function parseCategoryPage(html) {
     items: (units.businesses ?? []).map(mapUnit),
     pagination: paginate(page, totalPages, totalResults, pageSize),
     category: current ? { id: current.categoryId, name: current.displayName } : null,
+    // Sous-secteurs peuplés : les tranches d'un secteur saturé (plus de 10 000 entreprises).
+    subcategories: (props.categories?.subCategories ?? [])
+      .filter((s) => s.categoryId && s.numberOfBusinesses !== 0 && (!current || s.parentId === current.categoryId))
+      .map((s) => s.categoryId),
   };
+}
+
+/** Seuils de plus en plus stricts : chacun garde une partie de la tranche précédente. */
+const TRUST_CHAIN = ['', ...TRUST_SCORES.map((o) => o.value).filter(Boolean)];
+const REVIEWS_CHAIN = ['', ...REVIEW_COUNTS.map((o) => o.value).filter(Boolean)];
+const stricter = (chain, value) => chain[chain.indexOf(value ?? '') + 1] ?? null;
+
+/**
+ * Tranches plus étroites d'une page de secteur saturée : ses sous-secteurs, et
+ * pour une spécialité (sans sous-secteur), la note minimale suivante et les deux
+ * autres tris, qui ouvrent chacun une autre fenêtre de 10 000 entreprises.
+ */
+export function refineCategorySlice(slice, first) {
+  if (first.subcategories?.length) return first.subcategories.map((category) => ({ ...slice, category }));
+  const out = [];
+  const trustscore = stricter(TRUST_CHAIN, slice.trustscore);
+  if (trustscore) out.push({ ...slice, trustscore });
+  if (!slice.resorted) {
+    for (const { value } of SORTS) if (value !== slice.sort) out.push({ ...slice, sort: value, resorted: true });
+  }
+  return out;
+}
+
+/**
+ * Tranches plus étroites d'une recherche saturée : un pays à la fois, puis le
+ * nombre d'avis et la note minimale suivants.
+ */
+export function refineSearchSlice(slice) {
+  if (!slice.location) {
+    return COUNTRIES.map((code) => ({ ...slice, location: regionNames.of(code) }));
+  }
+  const out = [];
+  const numberOfReviews = stricter(REVIEWS_CHAIN, slice.numberOfReviews);
+  if (numberOfReviews) out.push({ ...slice, numberOfReviews });
+  const trustscore = stricter(TRUST_CHAIN, slice.trustscore);
+  if (trustscore) out.push({ ...slice, trustscore });
+  return out;
 }
 
 /** Page d'avis d'une entreprise (filtres déjà appliqués par Trustpilot). */

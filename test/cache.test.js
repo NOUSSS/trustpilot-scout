@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { TtlCache, Limiter, cached, prefetch } from '../src/cache.js';
+import { TtlCache, Limiter, Pacer, cached, prefetch } from '../src/cache.js';
 
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
@@ -95,4 +95,61 @@ test('prefetch remplit le cache sans lever d’erreur', async () => {
   await sleep(10);
   assert.equal(cache.get('bad'), undefined);
   assert.equal(cache.get('good'), 'page');
+});
+
+/** Horloge à la main : `sleep` avance le temps au lieu d'attendre. */
+function fakeClock() {
+  const clock = { t: 0, slept: [] };
+  clock.now = () => clock.t;
+  clock.sleep = async (ms) => {
+    clock.slept.push(ms);
+    clock.t += ms;
+  };
+  return clock;
+}
+
+test('Pacer : une rafale, puis le débit par minute', async () => {
+  const clock = fakeClock();
+  const pacer = new Pacer({ perMin: 60, burst: 3, now: clock.now, sleep: clock.sleep });
+  for (let i = 0; i < 3; i++) await pacer.take();
+  assert.equal(clock.t, 0);
+  // Un jeton par seconde ensuite.
+  await pacer.take();
+  await pacer.take();
+  assert.equal(clock.t, 2000);
+  // Le seau se remplit pendant l'inactivité, sans dépasser la rafale.
+  clock.t += 60000;
+  for (let i = 0; i < 3; i++) await pacer.take();
+  assert.equal(clock.t, 62000);
+  await pacer.take();
+  assert.equal(clock.t, 63000);
+});
+
+test('Pacer : les tâches de fond laissent la réserve aux autres', async () => {
+  const clock = fakeClock();
+  const pacer = new Pacer({ perMin: 60, burst: 4, reserve: 2, now: clock.now, sleep: clock.sleep });
+  await pacer.take({ background: true });
+  await pacer.take({ background: true });
+  assert.equal(clock.t, 0);
+  // Il reste 2 jetons : la tâche de fond attend, une recherche passe tout de suite.
+  await pacer.take();
+  assert.equal(clock.t, 0);
+  await pacer.take({ background: true });
+  assert.equal(clock.t, 2000);
+});
+
+test('Pacer à 0 par minute : aucune attente', async () => {
+  const clock = fakeClock();
+  const pacer = new Pacer({ perMin: 0, burst: 1, now: clock.now, sleep: clock.sleep });
+  for (let i = 0; i < 10; i++) await pacer.take({ background: true });
+  assert.equal(clock.t, 0);
+});
+
+test('Limiter : chaque tâche attend son jeton avant de prendre une place', async () => {
+  const order = [];
+  const pacer = { take: async ({ background }) => { order.push(`jeton ${background ? 'fond' : 'recherche'}`); } };
+  const limiter = new Limiter(1, { pacer });
+  await limiter.run(async () => order.push('tâche'), { background: true });
+  await limiter.run(async () => order.push('tâche'));
+  assert.deepEqual(order, ['jeton fond', 'tâche', 'jeton recherche', 'tâche']);
 });
