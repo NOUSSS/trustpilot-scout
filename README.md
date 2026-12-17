@@ -54,8 +54,6 @@ docker build -t trustpilot-scout .
 docker run -p 8787:8787 trustpilot-scout
 ```
 
-Version en ligne : https://trustpilot.feitanx.com
-
 Variables utiles :
 
 | Variable | Défaut | Rôle |
